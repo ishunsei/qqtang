@@ -331,6 +331,34 @@ func BuildLocalGameOverNotifyFromEvent(requestPacket []byte, roomID uint16, game
 	return buildLocalGameEventPush(requestPacket, roomID, gameDataSequence, NotifyGameOverEvent, body, nil)
 }
 
+// RewriteLocalGameOverNotification refreshes a queued result while preserving
+// its notification sequence and room route.
+func RewriteLocalGameOverNotification(packet []byte, data GameOverData) ([]byte, error) {
+	decoded, err := decodeLocalPacket(packet)
+	if err != nil {
+		return nil, err
+	}
+	if decoded.Command != GameEventNotifyCommand {
+		return nil, fmt.Errorf("game-over notification command 0x%04X, want 0x%04X", decoded.Command, GameEventNotifyCommand)
+	}
+	event, err := ParseNotifyGameEventPayload(decoded.Plaintext[localInnerHeaderSize:])
+	if err != nil {
+		return nil, err
+	}
+	if event.Schema != NotifyGameOverEvent {
+		return nil, fmt.Errorf("game-over notification schema 0x%04X, want 0x%04X", event.Schema, NotifyGameOverEvent)
+	}
+	event.Body, err = data.MarshalNetworkBinary()
+	if err != nil {
+		return nil, err
+	}
+	payload, err := event.MarshalNetworkBinary()
+	if err != nil {
+		return nil, err
+	}
+	return buildLocalNotificationFromRequest(packet, decoded, decoded.Command, payload, nil)
+}
+
 // BuildLocalGameOverPushForRecipient creates an unsolicited room-scoped
 // GAME_OVER from any authenticated packet template. It is used when a network
 // departure, rather than a client game-event request, concludes a round.

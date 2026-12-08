@@ -30,7 +30,7 @@ type tcpDispatchOutcome struct {
 	finalVictorySchedule         *adventureFinalVictorySchedule
 	postResponse                 func()
 	afterFollowUp                func()
-	afterStartFollowUp           func()
+	afterStartFollowUp           func([]byte)
 	closeAfterResponse           bool
 	handledWithoutResponse       bool
 	keepConnection               bool

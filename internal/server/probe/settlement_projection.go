@@ -2,6 +2,7 @@ package probe
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 
 	"qqtang/internal/game/match"
@@ -166,6 +167,33 @@ func addCompetitiveOutcomeBasePoints(data *game.GameOverData) {
 		)
 		addOutcomeBaseRewardScore(&data.Results[index], base)
 	}
+}
+
+// competitiveGameOverForDisplay adds picked-up experience to the wire result.
+// It leaves the original result available for the existing settlement path,
+// which already adds the same scene experience when persisting the profile.
+func competitiveGameOverForDisplay(data game.GameOverData, battle *match.CompetitiveBattle) game.GameOverData {
+	rewards := battle.SceneRewards()
+	data.Results = slices.Clone(data.Results)
+	for index := range data.Results {
+		result := &data.Results[index]
+		experience := rewards[result.PlayerID].Experience
+		if experience == 0 && (len(result.Fields) <= game.GameResultRewardFieldIndex ||
+			result.Fields[game.GameResultRewardFieldIndex].Count == 0) {
+			continue
+		}
+		result.Fields = slices.Clone(result.Fields)
+		for len(result.Fields) < game.GameResultKnownFieldCount {
+			result.Fields = append(result.Fields, game.GameResultField{})
+		}
+		field := &result.Fields[game.GameResultRewardFieldIndex]
+		// The competitive result window labels the left-hand value "Reward".
+		// Use it for the scene points alone, with the subtotal in Score.
+		field.Count = experience
+		field.Score = saturatingAddUint32(field.Score, experience)
+		result.Point = saturatingAddUint32(result.Point, experience)
+	}
+	return data
 }
 
 // applyAdventureOutcomeCourageMultiplier scales the total earned courage at

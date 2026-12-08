@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net"
 	"time"
+
+	"qqtang/internal/protocol/game"
 )
 
 // tcpSequenceDelivery contains the legacy client's ordered response,
@@ -30,7 +32,7 @@ type tcpSequenceDelivery struct {
 	startFollowUpDelay        time.Duration
 	postResponse              func()
 	afterFollowUp             func()
-	afterStartFollowUp        func()
+	afterStartFollowUp        func([]byte)
 	completeAdventure         bool
 	completeCompetitive       bool
 	adventureSettlement       *adventureSettlementCommit
@@ -82,14 +84,25 @@ func (server *Server) deliverTCPSequence(delivery tcpSequenceDelivery) bool {
 	}
 	if len(delivery.startFollowUp) != 0 {
 		server.waitStartFollowUp(delivery)
+		// A Boss round can accept loot during the delay, so build the display
+		// from the final reward snapshot before sending it to any player.
+		if settlement := delivery.competitiveRoomSettlement; settlement != nil {
+			display := competitiveGameOverForDisplay(settlement.GameOver, settlement.Battle)
+			packet, err := game.RewriteLocalGameOverNotification(delivery.startFollowUp, display)
+			if err == nil {
+				delivery.startFollowUp = packet
+			} else {
+				server.log(logEvent{Level: "error", Event: "competitive_game_over_display_failed", ConnectionID: delivery.connectionID, ErrorContext: err.Error()})
+			}
+		}
 		if !server.writeTCP(delivery.connection, delivery.connectionID, delivery.local, delivery.remote, delivery.startFollowUp, delivery.startFollowUpResult) {
 			if delivery.afterStartFollowUp != nil {
-				delivery.afterStartFollowUp()
+				delivery.afterStartFollowUp(delivery.startFollowUp)
 			}
 			return server.failDeliveredTCPSequence(delivery, delivery.startFollowUpResult)
 		}
 		if delivery.afterStartFollowUp != nil {
-			delivery.afterStartFollowUp()
+			delivery.afterStartFollowUp(delivery.startFollowUp)
 		}
 		completionResult = delivery.startFollowUpResult
 	}

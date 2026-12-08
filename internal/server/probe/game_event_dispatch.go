@@ -32,7 +32,7 @@ type gameEventMessageResult struct {
 	finalVictorySchedule         *adventureFinalVictorySchedule
 	handledWithoutResponse       bool
 	afterFollowUp                func()
-	afterStartFollowUp           func()
+	afterStartFollowUp           func([]byte)
 	afterResponse                func()
 }
 
@@ -1298,11 +1298,10 @@ func (server *Server) handleGameEventMessage(config ListenerConfig, session *con
 			action()
 		}
 	}
-	var afterStartFollowUp func()
+	var afterStartFollowUp func([]byte)
 	if len(startFollowUp) != 0 {
 		if inspection, err := game.InspectLocalPacket(startFollowUp); err == nil && (inspection.Command == game.GameEventNotifyCommand || inspection.Command == game.GameBeginNotifyCommand) {
-			notification := append([]byte(nil), startFollowUp...)
-			afterStartFollowUp = func() {
+			afterStartFollowUp = func(notification []byte) {
 				server.broadcastMatchNotificationToPlayers(session.RoomID, session.UIN, startFollowUpResult+"_peer", notification, startFollowUpPeerPlayers)
 			}
 		}

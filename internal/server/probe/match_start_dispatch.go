@@ -22,7 +22,7 @@ type matchStartMessageResult struct {
 	startFollowUpDelay  time.Duration
 	postResponse        func()
 	afterFollowUp       func()
-	afterStartFollowUp  func()
+	afterStartFollowUp  func([]byte)
 }
 
 type preparedRoomMatchStart struct {
@@ -219,8 +219,7 @@ func (server *Server) handleMatchStartMessage(config ListenerConfig, session *co
 		}
 	}
 	if len(prepared.startFollowUp) != 0 {
-		notification := append([]byte(nil), prepared.startFollowUp...)
-		result.afterStartFollowUp = func() {
+		result.afterStartFollowUp = func(notification []byte) {
 			server.broadcastMatchNotification(session.RoomID, session.UIN, prepared.startFollowUpResult+"_peer", notification)
 			if prepared.competitiveAirborne != nil {
 				server.scheduleCompetitiveAirborne(*prepared.competitiveAirborne)

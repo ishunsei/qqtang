@@ -2434,12 +2434,13 @@ func (server *Server) completeCompetitiveAIConclusionOnRoomActor(runtime *liveCo
 		server.removeCompetitiveBattle(runtime.gameID)
 		return
 	}
+	display := competitiveGameOverForDisplay(gameOver, battle)
 	for _, member := range members {
 		template := member.packetTemplate()
 		if len(template) == 0 {
 			continue
 		}
-		packet, err := game.BuildLocalGameOverPushForRecipient(template, runtime.roomID, server.nextGameDataSequence(), gameOver)
+		packet, err := game.BuildLocalGameOverPushForRecipient(template, runtime.roomID, server.nextGameDataSequence(), display)
 		if err != nil {
 			continue
 		}
@@ -2735,7 +2736,7 @@ func (server *Server) recordCompetitiveAIHumanPackagesOnRoomActor(runtime *liveC
 					destroyedItems = append(destroyedItems, battleengine.Pickup{SceneID: item.ItemID, Cell: battleengine.Cell{Row: int16(item.Row), Col: int16(item.Column)}, State: battleengine.PickupAvailable})
 				}
 				beforeExplosion := runtime.runtime.EngineSnapshot()
-				nativeEvents, acceptErr := runtime.runtime.AcceptNativeBombExplosionAt(explosion.ClientTime,verifiedBombs, mapHits, destroyedItems)
+				nativeEvents, acceptErr := runtime.runtime.AcceptNativeBombExplosionAt(explosion.ClientTime, verifiedBombs, mapHits, destroyedItems)
 				if acceptErr == nil {
 					nativeEvents = append(nativeEvents, runtime.reconcileVirtualExplosionHits(verifiedBombs, explosion.ClientTime)...)
 				}

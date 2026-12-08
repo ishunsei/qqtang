@@ -246,8 +246,9 @@ func (server *Server) finishCompetitiveDeparture(session *connectionSession, con
 	if transition.Battle == nil || transition.GameOver == nil {
 		return
 	}
+	display := competitiveGameOverForDisplay(*transition.GameOver, transition.Battle)
 	server.broadcastRoomNotification(roomID, session.UIN, "qqt_competitive_game_over_departure_peer", func(recipientPacket []byte) ([]byte, error) {
-		return game.BuildLocalGameOverPushForRecipient(recipientPacket, roomID, server.nextGameDataSequence(), *transition.GameOver)
+		return game.BuildLocalGameOverPushForRecipient(recipientPacket, roomID, server.nextGameDataSequence(), display)
 	})
 	members := server.liveRoomMatchSessions(roomID, gameID)
 	if len(members) == 0 {
