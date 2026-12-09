@@ -21,10 +21,11 @@ const (
 var errRoomActorShutdown = errors.New("room actor system is shutting down")
 
 type roomActorCommand struct {
-	roomID uint16
-	name   string
-	run    func() (any, error)
-	result chan<- roomActorResult
+	roomID  uint16
+	name    string
+	run     func() (any, error)
+	result  chan<- roomActorResult
+	onError func(error)
 }
 
 type roomActorResult struct {
@@ -54,15 +55,26 @@ type roomActorSystem struct {
 }
 
 func (system *roomActorSystem) call(roomID uint16, name string, run func() (any, error)) (any, error) {
-	if system == nil || run == nil {
-		return nil, fmt.Errorf("room actor command %q has no executor", name)
+	result := make(chan roomActorResult, 1)
+	if err := system.enqueue(roomActorCommand{roomID: roomID, name: name, run: run, result: result}); err != nil {
+		return nil, err
+	}
+	// Shutdown drains all accepted commands, so the caller can distinguish a
+	// rejected command from a committed transition.
+	completed := <-result
+	return completed.value, completed.err
+}
+
+func (system *roomActorSystem) enqueue(command roomActorCommand) error {
+	if system == nil || command.run == nil {
+		return fmt.Errorf("room actor command %q has no executor", command.name)
 	}
 	system.mu.RLock()
+	defer system.mu.RUnlock()
 	if system.closed {
-		system.mu.RUnlock()
-		return nil, fmt.Errorf("room actor command %q rejected: %w", name, errRoomActorShutdown)
+		return fmt.Errorf("room actor command %q rejected: %w", command.name, errRoomActorShutdown)
 	}
-	shard := &system.shards[uint32(roomID)%roomActorShardCount]
+	shard := &system.shards[uint32(command.roomID)%roomActorShardCount]
 	shard.once.Do(func() {
 		shard.commands = make(chan roomActorCommand, roomActorQueueSize)
 		shard.stop = make(chan struct{})
@@ -72,19 +84,10 @@ func (system *roomActorSystem) call(roomID uint16, name string, run func() (any,
 			shard.consume()
 		}()
 	})
-	result := make(chan roomActorResult, 1)
-	command := roomActorCommand{roomID: roomID, name: name, run: run, result: result}
-	// Hold the lifecycle read lock until the command is in the mailbox. Close
-	// takes the write lock before stopping executors, so a command is either
-	// rejected before submission or guaranteed to be part of the drain set.
+	// The lifecycle lock keeps admission atomic with shutdown. A full mailbox
+	// applies backpressure, so accepted commands never skip earlier facts.
 	shard.commands <- command
-	system.mu.RUnlock()
-	// Once accepted, a command always yields a result. During shutdown the
-	// consumer drains its accepted mailbox before exiting; returning early here
-	// would make the caller unable to distinguish a rejected command from a
-	// committed transition.
-	completed := <-result
-	return completed.value, completed.err
+	return nil
 }
 
 func (system *roomActorSystem) close() {
@@ -139,7 +142,11 @@ func (shard *roomActorShard) execute(command roomActorCommand) {
 		}()
 		completed.value, completed.err = command.run()
 	}()
-	command.result <- completed
+	if command.result != nil {
+		command.result <- completed
+	} else if completed.err != nil && command.onError != nil {
+		command.onError(completed.err)
+	}
 }
 
 func callRoomActor[T any](server *Server, roomID uint16, name string, run func() (T, error)) (T, error) {

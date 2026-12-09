@@ -8,7 +8,6 @@ import (
 	"qqtang/internal/clientdata/sceneelement"
 	"qqtang/internal/game/match"
 	roomstate "qqtang/internal/game/room"
-	"qqtang/internal/protocol/capture"
 	"qqtang/internal/protocol/game"
 )
 
@@ -732,10 +731,10 @@ func (server *Server) sendRoomFastUDPPayloadsFromIdentity(sourcePlayerID uint16,
 				return delivered, fmt.Errorf("write player %d UIN %d mode-1 endpoint %s: %w", recipient.PlayerID, recipient.UIN, recipient.Endpoint.Address, err)
 			}
 			delivered++
-			server.captureRecord(capture.NewRecord(
+			server.capturePacket(
 				time.Now(), "room-fast-udp", "server_to_client", "udp",
 				recipient.Endpoint.Local, recipient.Endpoint.Address.String(), data,
-			))
+			)
 		}
 	}
 	return delivered, nil

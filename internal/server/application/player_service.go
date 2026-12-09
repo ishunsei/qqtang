@@ -501,10 +501,10 @@ func (service *PlayerService) ConsumePreparedItem(ctx context.Context, uin uint3
 	if err := updated.SetPermanentInventoryItem(itemID, item.NumOfItem-1); err != nil {
 		return game.PlayerProfile{}, game.ItemInfo{}, err
 	}
-	if err := service.repository.Save(ctx, uin, updated); err != nil {
+	item.NumOfItem--
+	if err := service.repository.SetInventoryItem(ctx, uin, item); err != nil {
 		return game.PlayerProfile{}, game.ItemInfo{}, fmt.Errorf("persist prepared-use-prop inventory: %w", err)
 	}
-	item.NumOfItem--
 	return updated, item, nil
 }
 

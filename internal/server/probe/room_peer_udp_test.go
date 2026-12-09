@@ -122,17 +122,19 @@ func TestRoomPeerUDPRoutesOnlyAfterBothRoomEndpointsRegister(t *testing.T) {
 	}
 }
 
-func TestRoomPeerUDPHandshakeRelaysToAuthenticatedRoomPeers(t *testing.T) {
+func TestRoomPeerUDPHandshakeSupportsChangedSourceEndpoint(t *testing.T) {
 	server, actor, peer := newRoomPeerUDPTestServer(t)
 	serverSocket := listenRoomPeerUDPTest(t)
 	actorSocket := listenRoomPeerUDPTest(t)
+	registeredSocket := listenRoomPeerUDPTest(t)
 	peerSocket := listenRoomPeerUDPTest(t)
 	defer serverSocket.Close()
 	defer actorSocket.Close()
+	defer registeredSocket.Close()
 	defer peerSocket.Close()
 
 	server.roomPeerUDPEndpoints[roomPeerUDPKey{RoomID: 7, UIN: actor.UIN}] = roomPeerUDPEndpoint{
-		PlayerID: actor.Profile.PlayerID, Address: actorSocket.LocalAddr().(*net.UDPAddr), Connection: serverSocket,
+		PlayerID: actor.Profile.PlayerID, Address: registeredSocket.LocalAddr().(*net.UDPAddr), Connection: serverSocket,
 		Local: serverSocket.LocalAddr().String(), Listener: "game-udp", LastUpdated: time.Now(),
 	}
 	server.roomPeerUDPEndpoints[roomPeerUDPKey{RoomID: 7, UIN: peer.UIN}] = roomPeerUDPEndpoint{
@@ -163,19 +165,14 @@ func TestRoomPeerUDPHandshakeRelaysToAuthenticatedRoomPeers(t *testing.T) {
 	}
 }
 
-func TestRoomPeerUDPHandshakeRejectsUnregisteredSourceEndpoint(t *testing.T) {
+func TestRoomPeerUDPHandshakeRejectsSenderWithoutRegistration(t *testing.T) {
 	server, actor, peer := newRoomPeerUDPTestServer(t)
 	serverSocket := listenRoomPeerUDPTest(t)
-	registeredSocket := listenRoomPeerUDPTest(t)
-	spoofSocket := listenRoomPeerUDPTest(t)
+	actorSocket := listenRoomPeerUDPTest(t)
 	peerSocket := listenRoomPeerUDPTest(t)
 	defer serverSocket.Close()
-	defer registeredSocket.Close()
-	defer spoofSocket.Close()
+	defer actorSocket.Close()
 	defer peerSocket.Close()
-	server.roomPeerUDPEndpoints[roomPeerUDPKey{RoomID: 7, UIN: actor.UIN}] = roomPeerUDPEndpoint{
-		PlayerID: actor.Profile.PlayerID, Address: registeredSocket.LocalAddr().(*net.UDPAddr), Connection: serverSocket, LastUpdated: time.Now(),
-	}
 	server.roomPeerUDPEndpoints[roomPeerUDPKey{RoomID: 7, UIN: peer.UIN}] = roomPeerUDPEndpoint{
 		PlayerID: peer.Profile.PlayerID, Address: peerSocket.LocalAddr().(*net.UDPAddr), Connection: serverSocket, LastUpdated: time.Now(),
 	}
@@ -187,7 +184,7 @@ func TestRoomPeerUDPHandshakeRejectsUnregisteredSourceEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.handleLegacyUDPControl(serverSocket, "game-udp", "spoof", serverSocket.LocalAddr().String(), spoofSocket.LocalAddr().(*net.UDPAddr), data)
+	server.handleLegacyUDPControl(serverSocket, "game-udp", "unregistered", serverSocket.LocalAddr().String(), actorSocket.LocalAddr().(*net.UDPAddr), data)
 	if err = peerSocket.SetReadDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +474,7 @@ func TestRoomPeerUDPMulticastSkipsDepartedTargetAndKeepsLiveTarget(t *testing.T)
 			Data: []byte{1, 2, 3},
 		},
 	}
-	_, _, recipients, _, err := server.resolveLegacyUDPMulticastTargets(packet, actorEndpoint)
+	_, _, recipients, _, err := server.resolveLegacyUDPMulticastTargets(packet, actorEndpoint, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

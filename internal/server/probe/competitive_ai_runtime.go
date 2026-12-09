@@ -392,6 +392,7 @@ type liveCompetitiveAIRuntime struct {
 	worldTick           time.Duration
 	nativeGameStartedAt time.Time
 	runtime             *battleengine.Runtime
+	humanMu             sync.RWMutex
 	humanIDs            map[uint16]struct{}
 	virtualIDs          map[uint16]struct{}
 	movement            map[uint16]liveCompetitiveAIMovementProjection
@@ -636,15 +637,22 @@ func (server *Server) installCompetitiveAIRuntime(runtime *liveCompetitiveAIRunt
 	})
 }
 
+// Room-actor code reads membership under runtime.mu. Network readers only
+// need this smaller lock, which is never held during a world step or I/O.
+func (runtime *liveCompetitiveAIRuntime) hasHumanParticipant(playerID uint16) bool {
+	runtime.humanMu.RLock()
+	_, present := runtime.humanIDs[playerID]
+	runtime.humanMu.RUnlock()
+	return present
+}
+
 func (runtime *liveCompetitiveAIRuntime) markNativePeerReady(humanPlayerID, virtualPlayerID uint16) {
 	if runtime == nil {
 		return
 	}
 	key := liveCompetitiveAIPeerKey{humanPlayerID: humanPlayerID, virtualPlayerID: virtualPlayerID}
-	runtime.mu.Lock()
-	_, human := runtime.humanIDs[humanPlayerID]
+	human := runtime.hasHumanParticipant(humanPlayerID)
 	_, virtual := runtime.virtualIDs[virtualPlayerID]
-	runtime.mu.Unlock()
 	if !human || !virtual {
 		return
 	}
@@ -856,10 +864,10 @@ func (server *Server) recordCompetitiveAIHumanDeparture(gameID uint32, playerID 
 func (server *Server) recordCompetitiveAIHumanDepartureOnRoomActor(runtime *liveCompetitiveAIRuntime, playerID uint16) {
 	gameID := runtime.gameID
 	runtime.mu.Lock()
+	runtime.humanMu.Lock()
 	_, human := runtime.humanIDs[playerID]
-	if human {
-		delete(runtime.humanIDs, playerID)
-	}
+	delete(runtime.humanIDs, playerID)
+	runtime.humanMu.Unlock()
 	var err error
 	if human {
 		err = runtime.runtime.AcceptHumanDeparture(playerID)

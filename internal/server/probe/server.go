@@ -80,6 +80,8 @@ type Server struct {
 	logFile                     *os.File
 	logWriter                   io.Writer
 	logMu                       sync.Mutex
+	logOutput                   *diagnosticQueue[logEvent]
+	captureOutput               *diagnosticQueue[capturedPacket]
 	applicationMu               sync.Mutex
 	roomActors                  roomActorSystem
 	battleMu                    sync.RWMutex
@@ -91,6 +93,7 @@ type Server struct {
 	competitiveAIRuntime        map[uint32]*liveCompetitiveAIRuntime
 	liveMu                      sync.RWMutex
 	liveSessions                map[net.Conn]*connectionSession
+	udpRoutingSessions          map[uint32]net.Conn
 	roomPeerUDPMu               sync.Mutex
 	roomPeerUDPEndpoints        map[roomPeerUDPKey]roomPeerUDPEndpoint
 	roomPeerUDPPresence         map[uint32]roomPeerUDPEndpoint
@@ -109,6 +112,7 @@ type connectionSession struct {
 	projectionMu sync.Mutex
 	projections  []sessionProjection
 	done         chan struct{}
+	writes       chan tcpWriteRequest
 	auxiliary    bool
 	continuation bool
 	UIN          uint32
@@ -130,6 +134,7 @@ type connectionSession struct {
 	detachedRoomID uint16
 	worldUIN       uint32
 	liveUIN        atomic.Uint32
+	udpRoutingUIN  uint32 // protected by the server's liveMu
 	liveRoomID     atomic.Uint32
 	// livePlayerID is the immutable room-wire identity used while locating a
 	// peer. Keeping it atomic avoids re-locking the request actor's session
@@ -548,6 +553,7 @@ func New(config Config) (*Server, error) {
 		}
 		server.logWriter = io.MultiWriter(os.Stdout, server.logFile)
 	}
+	server.startDiagnosticOutput()
 	server.competitiveAICloser = competitiveAICloser
 	competitiveAICloser = nil
 	if config.CompetitiveAI.Enabled {
@@ -724,6 +730,8 @@ func (server *Server) closeResources() error {
 	// goroutines. Keep them open until every producer has observed shutdown and
 	// completed its connection-departure cleanup.
 	server.wg.Wait()
+	server.captureOutput.close()
+	server.logOutput.close()
 	if err := server.capture.Close(); err != nil && first == nil {
 		first = err
 	}
@@ -764,10 +772,23 @@ func (server *Server) handleTCP(ctx context.Context, connection net.Conn, config
 	defer connection.Close()
 	local, remote := connection.LocalAddr().String(), connection.RemoteAddr().String()
 	session := &connectionSession{Profile: server.config.seedPlayerProfile(), done: make(chan struct{})}
+	if config.Response.dynamicQQTSession() {
+		session.writes = make(chan tcpWriteRequest, tcpWriteQueueSize)
+	}
 	if !server.registerLiveSession(session, connection, id, local, remote) {
 		return
 	}
 	defer server.unregisterLiveSession(connection)
+	stopSession := sync.OnceFunc(func() {
+		close(session.done)
+		if session.writes != nil {
+			_ = connection.Close()
+		}
+	})
+	defer stopSession()
+	if session.writes != nil {
+		server.wg.Go(func() { server.serveTCPWrites(session) })
+	}
 	server.log(logEvent{Level: "info", Event: "connection_opened", ConnectionID: id, Network: "tcp", LocalAddress: local, RemoteAddress: remote, Result: config.Name})
 	defer server.log(logEvent{Level: "info", Event: "connection_closed", ConnectionID: id, Network: "tcp", LocalAddress: local, RemoteAddress: remote, Result: config.Name})
 	if config.Response.OnConnectHex != "" {
@@ -779,7 +800,7 @@ func (server *Server) handleTCP(ctx context.Context, connection net.Conn, config
 	buffer := make([]byte, server.config.MaxPacketSize)
 	var pending []byte
 	defer func() {
-		close(session.done)
+		stopSession()
 		depart := func() error {
 			session.mu.Lock()
 			defer session.mu.Unlock()
@@ -872,7 +893,7 @@ func (server *Server) handleTCPMessage(connection net.Conn, config ListenerConfi
 		server.rememberAuthenticatedSession(session, remote)
 		session.mu.Unlock()
 	}()
-	server.captureRecord(capture.NewRecord(time.Now(), id, "client_to_server", "tcp", local, remote, data))
+	server.capturePacket(time.Now(), id, "client_to_server", "tcp", local, remote, data)
 	received := logEvent{Level: "info", Event: "message_received", ConnectionID: id, MessageLength: len(data), Result: "captured", Network: "tcp", LocalAddress: local, RemoteAddress: remote}
 	if inspection, inspectErr := game.InspectLocalPacket(data); inspectErr == nil {
 		received.MessageID = fmt.Sprintf("0x%04X", inspection.Command)
@@ -1668,11 +1689,7 @@ func adventureDepartureGameOverData(battle *match.AdventureBattle, departure mat
 	return data, nil
 }
 
-func (server *Server) writeTCP(connection net.Conn, id, local, remote string, data []byte, result string) bool {
-	if session := server.liveSessionForConnection(connection); session != nil {
-		session.sendMu.Lock()
-		defer session.sendMu.Unlock()
-	}
+func (server *Server) writeTCPPayload(connection net.Conn, id, local, remote string, data []byte, result string) bool {
 	if err := connection.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		server.log(logEvent{Level: "error", Event: "set_write_deadline_failed", ConnectionID: id, ErrorContext: err.Error()})
 		return false
@@ -1681,7 +1698,7 @@ func (server *Server) writeTCP(connection net.Conn, id, local, remote string, da
 		server.log(logEvent{Level: "error", Event: "tcp_write_failed", ConnectionID: id, MessageLength: len(data), ErrorContext: err.Error()})
 		return false
 	}
-	server.captureRecord(capture.NewRecord(time.Now(), id, "server_to_client", "tcp", local, remote, data))
+	server.capturePacket(time.Now(), id, "server_to_client", "tcp", local, remote, data)
 	server.log(logEvent{Level: "info", Event: "message_sent", ConnectionID: id, MessageLength: len(data), Result: result, Network: "tcp", LocalAddress: local, RemoteAddress: remote})
 	return true
 }
@@ -1718,7 +1735,7 @@ func (server *Server) serveUDP(ctx context.Context, connection *net.UDPConn, con
 		// on this single receive goroutine; action and unknown datagrams keep their
 		// full inbound/outbound evidence.
 		if !roomPeerMulticastDatagram(data) {
-			server.captureRecord(capture.NewRecord(time.Now(), id, "client_to_server", "udp", local, remote.String(), data))
+			server.capturePacket(time.Now(), id, "client_to_server", "udp", local, remote.String(), data)
 			server.log(logEvent{Level: "info", Event: "message_received", ConnectionID: id, MessageLength: n, Result: "captured", Network: "udp", LocalAddress: local, RemoteAddress: remote.String()})
 		}
 		if server.handleLegacyUDPControl(connection, config.Name, id, local, remote, data) {
@@ -1733,7 +1750,7 @@ func (server *Server) serveUDP(ctx context.Context, connection *net.UDPConn, con
 				server.log(logEvent{Level: "error", Event: "udp_write_failed", ConnectionID: id, ErrorContext: err.Error()})
 				continue
 			}
-			server.captureRecord(capture.NewRecord(time.Now(), id, "server_to_client", "udp", local, remote.String(), response))
+			server.capturePacket(time.Now(), id, "server_to_client", "udp", local, remote.String(), response)
 			server.log(logEvent{Level: "info", Event: "message_sent", ConnectionID: id, MessageLength: len(response), Result: result, Network: "udp", LocalAddress: local, RemoteAddress: remote.String()})
 		}
 	}
@@ -1760,12 +1777,6 @@ func (server *Server) nextGameDataSequence() uint32 {
 	return sequence
 }
 
-func (server *Server) captureRecord(record capture.Record) {
-	if err := server.capture.Write(record); err != nil {
-		server.recordError(err)
-	}
-}
-
 func (server *Server) recordError(err error) {
 	server.mu.Lock()
 	if server.firstErr == nil {
@@ -1777,6 +1788,18 @@ func (server *Server) recordError(err error) {
 
 func (server *Server) log(event logEvent) {
 	event.Time = time.Now().UTC()
+	if server.logOutput == nil {
+		server.writeLogEvent(event)
+		return
+	}
+	reserve := diagnosticLogReserve
+	if event.Level == "warn" || event.Level == "error" {
+		reserve = 0
+	}
+	server.logOutput.offer(0, 0, reserve, func() logEvent { return event })
+}
+
+func (server *Server) writeLogEvent(event logEvent) {
 	server.logMu.Lock()
 	defer server.logMu.Unlock()
 	// Encoder already writes one complete JSON record. A new 4 KiB buffered

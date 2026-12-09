@@ -567,6 +567,9 @@ func (server *Server) unregisterLiveSession(connection net.Conn) {
 	delete(server.liveSessions, connection)
 	uin := uint32(0)
 	if session != nil {
+		if server.udpRoutingSessions[session.udpRoutingUIN] == connection {
+			delete(server.udpRoutingSessions, session.udpRoutingUIN)
+		}
 		uin = session.liveUIN.Load()
 	}
 	identityStillLive := false
@@ -692,7 +695,7 @@ func (server *Server) broadcastRoomNotificationWhere(roomID uint16, actorUIN uin
 			})
 			continue
 		}
-		server.writeTCP(recipient.connection, recipient.connectionID, recipient.localAddress, recipient.remoteAddress, packet, result)
+		server.queueTCPNotification(recipient, packet, result)
 	}
 }
 

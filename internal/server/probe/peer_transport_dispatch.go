@@ -73,9 +73,7 @@ func (server *Server) handleCompetitiveAIVirtualUDPOK(session *connectionSession
 	if !virtual {
 		return protocolMessageResult{}, false
 	}
-	runtime.mu.Lock()
-	_, human := runtime.humanIDs[session.routingPlayerID()]
-	runtime.mu.Unlock()
+	human := runtime.hasHumanParticipant(session.routingPlayerID())
 	if !human {
 		return protocolMessageResult{handled: true, result: "qqt_competitive_ai_udp_ok_rejected"}, true
 	}

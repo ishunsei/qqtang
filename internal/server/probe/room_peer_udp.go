@@ -8,7 +8,6 @@ import (
 	"time"
 
 	roomstate "qqtang/internal/game/room"
-	"qqtang/internal/protocol/capture"
 	"qqtang/internal/protocol/game"
 )
 
@@ -133,7 +132,7 @@ func (server *Server) handleLegacyUDPPeerHandshake(connection *net.UDPConn, conn
 			})
 			continue
 		}
-		server.captureRecord(capture.NewRecord(time.Now(), connectionID, "server_to_client", "udp", target.Local, target.Address.String(), data))
+		server.capturePacket(time.Now(), connectionID, "server_to_client", "udp", target.Local, target.Address.String(), data)
 		server.log(logEvent{
 			Level: "info", Event: "room_peer_udp_handshake_routed", ConnectionID: connectionID,
 			AccountID: fmt.Sprint(handshake.UIN), RoomID: fmt.Sprint(roomID), MessageLength: len(data),
@@ -168,9 +167,7 @@ func (server *Server) handleCompetitiveAIVirtualPeerHandshake(connection *net.UD
 		return false
 	}
 	humanPlayerID := sender.routingPlayerID()
-	runtime.mu.Lock()
-	_, human := runtime.humanIDs[humanPlayerID]
-	runtime.mu.Unlock()
+	human := runtime.hasHumanParticipant(humanPlayerID)
 	if !human {
 		return false
 	}
@@ -204,7 +201,7 @@ func (server *Server) handleCompetitiveAIVirtualPeerHandshake(connection *net.UD
 			server.log(logEvent{Level: "error", Event: "competitive_ai_peer_handshake_failed", ConnectionID: connectionID, AccountID: fmt.Sprint(handshake.UIN), RoomID: fmt.Sprint(runtime.roomID), MessageLength: len(data), Result: fmt.Sprintf("virtual_player_%d", projection.PlayerID), ErrorContext: err.Error(), Network: "udp", LocalAddress: local, RemoteAddress: remote.String()})
 			continue
 		}
-		server.captureRecord(capture.NewRecord(time.Now(), connectionID, "server_to_client", "udp", local, remote.String(), response))
+		server.capturePacket(time.Now(), connectionID, "server_to_client", "udp", local, remote.String(), response)
 		server.log(logEvent{Level: "info", Event: "competitive_ai_peer_handshake_ready", ConnectionID: connectionID, AccountID: fmt.Sprint(handshake.UIN), RoomID: fmt.Sprint(runtime.roomID), MessageLength: len(response), Result: fmt.Sprintf("virtual_player_%d", projection.PlayerID), Network: "udp", LocalAddress: local, RemoteAddress: remote.String()})
 	}
 	return true
@@ -352,7 +349,7 @@ func (server *Server) replyLegacyUDPObservedEndpoint(connection *net.UDPConn, co
 		})
 		return
 	}
-	server.captureRecord(capture.NewRecord(time.Now(), connectionID, "server_to_client", "udp", local, remote.String(), response))
+	server.capturePacket(time.Now(), connectionID, "server_to_client", "udp", local, remote.String(), response)
 	server.log(logEvent{
 		Level: "info", Event: "legacy_udp_presence_observed", ConnectionID: connectionID,
 		AccountID: fmt.Sprint(request.Header.UIN), MessageLength: len(response),
@@ -485,14 +482,22 @@ func (server *Server) recordCompetitiveAIHumanUDPPackages(gameID uint32, senderI
 	if runtime == nil {
 		return
 	}
-	err := runRoomActor(server, runtime.roomID, "competitive-ai-native-udp", func() error {
-		if runtime.acceptNativeUDPPacket(senderID, number) {
-			server.recordCompetitiveAIHumanPackagesOnRoomActor(runtime, packages)
-		}
-		return nil
+	report := func(err error) {
+		server.log(logEvent{Level: "error", Event: "competitive_ai_native_udp_failed", RoomID: fmt.Sprint(runtime.roomID), ErrorContext: err.Error()})
+	}
+	// Submit in receive order to the same executor responsible for ticks and
+	// reliable room commands. Other UDP traffic can proceed once admitted.
+	err := server.roomActors.enqueue(roomActorCommand{
+		roomID: runtime.roomID, name: "competitive-ai-native-udp", onError: report,
+		run: func() (any, error) {
+			if runtime.acceptNativeUDPPacket(senderID, number) {
+				server.recordCompetitiveAIHumanPackagesOnRoomActor(runtime, packages)
+			}
+			return nil, nil
+		},
 	})
 	if err != nil {
-		server.log(logEvent{Level: "error", Event: "competitive_ai_native_udp_failed", RoomID: fmt.Sprint(runtime.roomID), ErrorContext: err.Error()})
+		report(err)
 	}
 }
 
@@ -546,7 +551,7 @@ func (server *Server) relayLegacyUDPMulticastPayload(connection *net.UDPConn, co
 		if report {
 			// Retain one raw sample per route/second. This is diagnostic sampling
 			// only; every authenticated datagram above has already been forwarded.
-			server.captureRecord(capture.NewRecord(time.Now(), connectionID, "server_to_client", "udp", local, target.Address.String(), data))
+			server.capturePacket(time.Now(), connectionID, "server_to_client", "udp", local, target.Address.String(), data)
 			server.log(logEvent{
 				Level: "info", Event: "room_peer_udp_multicast_routed_summary", ConnectionID: connectionID,
 				AccountID: fmt.Sprint(senderUIN), RoomID: fmt.Sprint(roomID), MessageLength: len(data),
@@ -658,7 +663,7 @@ func (server *Server) handleLegacyUDPRoomPeer(connection *net.UDPConn, listenerN
 		})
 		return
 	}
-	server.captureRecord(capture.NewRecord(time.Now(), connectionID, "server_to_client", "udp", target.Local, target.Address.String(), routedData))
+	server.capturePacket(time.Now(), connectionID, "server_to_client", "udp", target.Local, target.Address.String(), routedData)
 	server.log(logEvent{
 		Level: "info", Event: "room_peer_udp_routed", ConnectionID: connectionID,
 		AccountID: fmt.Sprint(packet.Header.UIN), RoomID: fmt.Sprint(roomID),
@@ -691,9 +696,7 @@ func (server *Server) handleCompetitiveAIVirtualRoomPeer(connection *net.UDPConn
 	if !virtual {
 		return false
 	}
-	runtime.mu.Lock()
-	_, human := runtime.humanIDs[packet.Header.PlayerID]
-	runtime.mu.Unlock()
+	human := runtime.hasHumanParticipant(packet.Header.PlayerID)
 	if !human || sender.liveRoomID.Load() != uint32(runtime.roomID) || sender.gameplayGameID() != runtime.gameID {
 		server.log(logEvent{
 			Level: "warn", Event: "competitive_ai_room_peer_rejected", ConnectionID: connectionID,
@@ -762,7 +765,7 @@ func (server *Server) handleCompetitiveAIVirtualRoomPeer(connection *net.UDPConn
 		})
 		return true
 	}
-	server.captureRecord(capture.NewRecord(time.Now(), connectionID, "server_to_client", "udp", local, remote.String(), encoded))
+	server.capturePacket(time.Now(), connectionID, "server_to_client", "udp", local, remote.String(), encoded)
 	// The authenticated Type-3 request plus a successful same-socket response is
 	// the native proof that this human/virtual pair has an installed UDP route.
 	// The client does not necessarily emit a later non-zero reliable 0x0086 for
@@ -811,38 +814,22 @@ func (server *Server) resolveLegacyUDPMulticastTargets(packet game.LegacyUDPCont
 	if gameID := sender.gameplayGameID(); gameID != 0 {
 		aiRuntime = server.competitiveAIRuntimeForGame(gameID)
 		if aiRuntime != nil && aiRuntime.roomID == roomID {
-			// Snapshot runtime membership before entering roomPeerUDPMu below.
-			// The AI world tick holds runtime.mu while resolving native UDP
-			// recipients, which takes roomPeerUDPMu. Taking the same locks in
-			// reverse order here deadlocks on the first client multicast after
-			// virtual movement/bomb projection.
-			aiRuntime.mu.Lock()
-			_, aiSenderHuman = aiRuntime.humanIDs[packet.Header.PlayerID]
-			aiRuntime.mu.Unlock()
+			aiSenderHuman = aiRuntime.hasHumanParticipant(packet.Header.PlayerID)
 		}
 	}
-	eligiblePeers := make(map[uint32]uint16)
-	server.liveMu.RLock()
-	candidates := make([]*connectionSession, 0, len(server.liveSessions))
-	for _, live := range server.liveSessions {
-		uin := live.liveUIN.Load()
-		if uin == 0 || uin == packet.Header.UIN || live.liveRoomID.Load() != uint32(roomID) {
+	eligiblePeers := make(map[uint32]uint16, len(packet.Multicast.Targets))
+	for _, requested := range packet.Multicast.Targets {
+		if requested.UIN == packet.Header.UIN || !snapshotHasRoomPeer(snapshot, requested.PlayerID) {
 			continue
 		}
-		candidates = append(candidates, live)
-	}
-	server.liveMu.RUnlock()
-	for _, live := range candidates {
-		uin, playerID := live.liveUIN.Load(), live.routingPlayerID()
-		matchesRoom := live.liveRoomID.Load() == uint32(roomID)
-		if uin != 0 && uin != packet.Header.UIN && matchesRoom && snapshotHasRoomPeer(snapshot, playerID) {
-			eligiblePeers[uin] = playerID
+		live := server.liveUDPSession(requested.UIN, requested.PlayerID, roomID)
+		if live != nil && live.liveRoomID.Load() == uint32(roomID) && live.liveUIN.Load() == requested.UIN {
+			eligiblePeers[requested.UIN] = requested.PlayerID
 		}
 	}
 
 	server.roomPeerUDPMu.Lock()
 	defer server.roomPeerUDPMu.Unlock()
-	server.pruneRoomPeerUDPEndpointsLocked(now)
 	// TCP and UDP may use different public exits, and a NAT mapping can change
 	// after the one-shot Type-1 exchange. Addresses are delivery routes, not
 	// account identities. Learn the current mode-1 route from Type-2 only after
@@ -907,21 +894,55 @@ func (server *Server) validateLegacyUDPSender(header game.LegacyUDPControlHeader
 	if remote == nil {
 		return nil, fmt.Errorf("observed endpoint is absent")
 	}
+	if live := server.liveUDPSession(header.UIN, header.PlayerID, 0); live != nil {
+		return live, nil
+	}
+	return nil, fmt.Errorf("sender player %d UIN %d has no live session", header.PlayerID, header.UIN)
+}
+
+// Cache the current authenticated socket, never its room or player projection.
+// A stale or absent cache entry falls back to liveSessions so reconnects and
+// room changes retain the same authority as uncached routing.
+func (server *Server) liveUDPSession(uin uint32, playerID, roomID uint16) *connectionSession {
+	if uin == 0 || playerID == 0 {
+		return nil
+	}
+	matches := func(session *connectionSession) bool {
+		return session != nil && session.liveUIN.Load() == uin && session.routingPlayerID() == playerID &&
+			(roomID == 0 || session.liveRoomID.Load() == uint32(roomID))
+	}
 	server.liveMu.RLock()
-	candidates := make([]*connectionSession, 0, 1)
-	for _, live := range server.liveSessions {
-		if header.UIN != 0 && live.liveUIN.Load() == header.UIN {
-			candidates = append(candidates, live)
+	if session := server.liveSessions[server.udpRoutingSessions[uin]]; matches(session) {
+		server.liveMu.RUnlock()
+		return session
+	}
+	var connection net.Conn
+	for candidate, live := range server.liveSessions {
+		if matches(live) {
+			connection = candidate
+			break
 		}
 	}
 	server.liveMu.RUnlock()
-	for _, live := range candidates {
-		matches := live.liveUIN.Load() == header.UIN && live.routingPlayerID() == header.PlayerID
-		if matches {
-			return live, nil
-		}
+	if connection == nil {
+		return nil
 	}
-	return nil, fmt.Errorf("sender player %d UIN %d has no live session", header.PlayerID, header.UIN)
+
+	server.liveMu.Lock()
+	defer server.liveMu.Unlock()
+	session := server.liveSessions[connection]
+	if !matches(session) {
+		return nil
+	}
+	if server.udpRoutingSessions == nil {
+		server.udpRoutingSessions = make(map[uint32]net.Conn)
+	}
+	if previous := session.udpRoutingUIN; previous != uin && server.udpRoutingSessions[previous] == connection {
+		delete(server.udpRoutingSessions, previous)
+	}
+	server.udpRoutingSessions[uin] = connection
+	session.udpRoutingUIN = uin
+	return session
 }
 
 type roomPeerUDPValidation struct {

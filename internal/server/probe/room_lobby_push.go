@@ -88,6 +88,6 @@ func (server *Server) broadcastRoomLobbyMutationExcept(sectionID, roomID uint16,
 			})
 			continue
 		}
-		server.writeTCP(recipient.connection, recipient.connectionID, recipient.localAddress, recipient.remoteAddress, packet, result)
+		server.queueTCPNotification(recipient, packet, result)
 	}
 }
